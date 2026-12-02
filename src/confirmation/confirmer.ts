@@ -134,8 +134,11 @@ export class ReservationConfirmer {
   }
 
   private async handleConfirmationDialog(): Promise<boolean> {
-    // Wait for the modal to appear
-    const modalButtonSelector = 'button:has-text("Confirmer la réservation")';
+    // Wait for the modal to appear. Scope the selector to the dialog: the page
+    // behind it has buttons with the same label, and the first one in the DOM
+    // is the (now covered) page button, whose clicks the modal overlay intercepts.
+    const dialogSelector = '.MuiDialog-root';
+    const modalButtonSelector = `:is(${dialogSelector}, [role="dialog"]) button:has-text("Confirmer la réservation")`;
     
     try {
       // Wait up to 5 seconds for the modal button to appear
@@ -149,6 +152,13 @@ export class ReservationConfirmer {
         await randomSleep(500, 1000);
         await modalButton.click();
         logger.info('Clicked "Confirmer la réservation" in modal');
+
+        // The modal closes once the confirmation is sent
+        try {
+          await this.page.waitForSelector(dialogSelector, { state: 'hidden', timeout: 15000 });
+        } catch {
+          logger.warn('Confirmation modal still open after click');
+        }
         
         // Wait for the confirmation to process
         try {
