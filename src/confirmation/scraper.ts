@@ -1,4 +1,4 @@
-import { Page } from 'playwright';
+import { ElementHandle, Page } from 'playwright';
 import { logger } from '../utils/logger';
 import { Reservation } from '../notifications/telegram';
 import { randomSleep } from '../utils/helpers';
@@ -235,6 +235,10 @@ export class ReservationScraper {
             const trainMatch = allText.match(/(?:TGV|INOUI|INTERCITÉS?)\s*(?:INOUI\s*)?N°\s*(\d+)/i);
             const trainNumber = trainMatch ? trainMatch[1] : '';
 
+            // Booking reference: the stable, unique identifier of a reservation card
+            const refMatch = allText.match(/R[ée]f\.?\s*Dossier\s*:\s*([A-Z0-9]{4,10})/i);
+            const reference = refMatch ? refMatch[1].toUpperCase() : '';
+
             // Extract date - look for French date patterns
             const dateMatch = allText.match(/(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\s+(\d{1,2})\s+(janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre)\s+(\d{4})/i);
 
@@ -243,6 +247,7 @@ export class ReservationScraper {
               times,
               datetimes,
               trainNumber,
+              reference,
               dateMatch: dateMatch ? { day: dateMatch[1], month: dateMatch[2], year: dateMatch[3] } : null,
               fullText: allText.substring(0, 500) // For debugging
             };
@@ -253,7 +258,7 @@ export class ReservationScraper {
             continue;
           }
 
-          logger.info(`Button ${i} (disabled=${isDisabled}): stations=${data.stations.join(' → ')}, times=${data.times.join(', ')}, train=${data.trainNumber}`);
+          logger.info(`Button ${i} (disabled=${isDisabled}): stations=${data.stations.join(' → ')}, times=${data.times.join(', ')}, train=${data.trainNumber}, ref=${data.reference || '?'}`);
 
           // Parse the date
           let departureDate = new Date();
@@ -282,6 +287,7 @@ export class ReservationScraper {
             departureDate,
             departureTime,
             trainNumber: data.trainNumber || 'Unknown',
+            reference: data.reference || undefined,
             status: 'pending',
             confirmable: !isDisabled
           });
@@ -345,52 +351,64 @@ export class ReservationScraper {
     return hoursUntilDeparture > 0 && hoursUntilDeparture <= 48;
   }
 
-  async getConfirmButtonForReservation(reservation: Reservation): Promise<any | null> {
-    // Find the confirm button associated with this reservation
-    const confirmSelectors = [
-      `button:has-text("Confirmer")`,
-      `a:has-text("Confirmer")`,
-      `[data-testid*="confirm"]`,
-      `.confirm-button`,
-      `button:has-text("Confirm")`
-    ];
-
-    for (const selector of confirmSelectors) {
-      try {
-        const buttons = await this.page.$$(selector);
-        for (const button of buttons) {
-          // Check if this button is near our reservation's info
-          const isRelated = await button.evaluate((el: HTMLElement, resInfo: any) => {
-            let parent = el.parentElement;
-            for (let i = 0; i < 10 && parent; i++) {
-              const text = parent.innerText.toLowerCase();
-              if (text.includes(resInfo.origin.toLowerCase()) ||
-                text.includes(resInfo.destination.toLowerCase())) {
-                return true;
-              }
-              parent = parent.parentElement;
-            }
-            return false;
-          }, { origin: reservation.origin, destination: reservation.destination });
-
-          if (isRelated && await button.isVisible()) {
-            return button;
-          }
+  /**
+   * Find the card of one reservation, identified by its booking reference.
+   * A card is the smallest ancestor of one of its buttons that holds both the
+   * departure and arrival <time> elements (the same rule used to read a
+   * reservation). A container showing more than one reference spans several
+   * cards and is ignored.
+   */
+  private async findReservationCard(reference: string): Promise<ElementHandle<HTMLElement> | null> {
+    const handle = await this.page.evaluateHandle((ref: string) => {
+      const refRe = /R[ée]f\.?\s*Dossier\s*:\s*([A-Z0-9]{4,10})/gi;
+      for (const button of Array.from(document.querySelectorAll('button'))) {
+        let card = button.parentElement;
+        for (let j = 0; j < 15 && card; j++) {
+          if (card.querySelectorAll('time').length >= 2) break;
+          card = card.parentElement;
         }
-      } catch {
-        continue;
+        if (!card) continue;
+        const refs = new Set(Array.from(card.innerText.matchAll(refRe), m => m[1].toUpperCase()));
+        if (refs.size === 1 && refs.has(ref)) return card;
       }
-    }
+      return null;
+    }, reference);
 
-    // Fallback: return the first visible confirm button
-    for (const selector of confirmSelectors) {
-      const button = await this.page.$(selector);
-      if (button && await button.isVisible()) {
-        return button;
-      }
-    }
+    const card = handle.asElement() as ElementHandle<HTMLElement> | null;
+    if (!card) await handle.dispose();
+    return card;
+  }
 
-    return null;
+  /**
+   * Find the "Confirmer la réservation" button of one reservation card.
+   * Returns null when the card is not found or has no such button (e.g.
+   * already confirmed). Never falls back to another card's button.
+   */
+  async getConfirmButtonForReservation(reservation: Reservation): Promise<ElementHandle | null> {
+    if (!reservation.reference) {
+      logger.warn(`No booking reference for ${reservation.origin} → ${reservation.destination}, cannot locate its card`);
+      return null;
+    }
+    const card = await this.findReservationCard(reservation.reference);
+    if (!card) return null;
+    return card.$('button:has-text("Confirmer la réservation")');
+  }
+
+  /**
+   * Read the state of one reservation card, identified by its booking reference.
+   */
+  async getReservationCardState(reference: string): Promise<{ found: boolean; confirmed: boolean; confirmButtonEnabled: boolean }> {
+    const card = await this.findReservationCard(reference);
+    if (!card) return { found: false, confirmed: false, confirmButtonEnabled: false };
+    return card.evaluate((el: HTMLElement) => {
+      const confirmButton = Array.from(el.querySelectorAll('button'))
+        .find(b => /confirmer la r[ée]servation/i.test(b.innerText));
+      return {
+        found: true,
+        confirmed: /r[ée]servation confirm[ée]e/i.test(el.innerText),
+        confirmButtonEnabled: !!confirmButton && !confirmButton.disabled,
+      };
+    });
   }
 
   private async saveDebugScreenshot(prefix: string): Promise<void> {

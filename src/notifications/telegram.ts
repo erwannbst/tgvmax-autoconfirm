@@ -9,6 +9,8 @@ export interface Reservation {
   departureDate: Date;
   departureTime: string;
   trainNumber: string;
+  /** Booking reference ("Ref. Dossier"), unique per reservation card */
+  reference?: string;
   status: 'pending' | 'confirmed' | 'cancelled';
   /** Whether the confirm button is enabled (false = too early to confirm) */
   confirmable: boolean;

@@ -82,7 +82,7 @@ export class ReservationConfirmer {
       const confirmButton = await this.scraper.getConfirmButtonForReservation(reservation);
 
       if (!confirmButton) {
-        throw new Error('Could not find confirm button');
+        throw new Error(`Could not find confirm button for reservation ${reservation.reference ?? '(no reference)'}`);
       }
 
       // Double-check if button is disabled (in case state changed)
@@ -178,28 +178,25 @@ export class ReservationConfirmer {
   private async verifyConfirmation(reservation: Reservation): Promise<boolean> {
     logger.info('Verifying confirmation status...');
 
-    // Check if the confirm button is still there and enabled
-    const confirmButton = await this.scraper.getConfirmButtonForReservation(reservation);
-    
-    if (!confirmButton) {
-      logger.info('Confirm button not found - success');
+    if (!reservation.reference) {
+      logger.warn('No booking reference, cannot verify which card was confirmed');
+      return false;
+    }
+
+    // Look at this reservation's own card, never at another one
+    const state = await this.scraper.getReservationCardState(reservation.reference);
+
+    if (!state.found) {
+      logger.warn(`Card for ${reservation.reference} not found after confirming - cannot verify`);
+      return false;
+    }
+
+    if (state.confirmed) {
+      logger.info(`Card ${reservation.reference} shows "Réservation confirmée" - success`);
       return true;
     }
 
-    const isVisible = await confirmButton.isVisible();
-    if (!isVisible) {
-      logger.info('Confirm button is no longer visible - success');
-      return true;
-    }
-
-    const isDisabled = await confirmButton.evaluate((el: HTMLButtonElement) => el.disabled);
-    if (isDisabled) {
-      logger.info('Confirm button is now disabled - success');
-      return true;
-    }
-
-    // Button is still visible and enabled - confirmation failed
-    logger.warn('Confirm button is still enabled - confirmation failed');
+    logger.warn(`Card ${reservation.reference} not marked as confirmed (confirm button ${state.confirmButtonEnabled ? 'still enabled' : 'absent or disabled'})`);
     return false;
   }
 
